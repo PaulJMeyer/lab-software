@@ -178,6 +178,15 @@ class TestAnalyzeCommand:
             result = runner.invoke(cli, ["analyze", "--id", "123456789"], input="3\nN\n")
             assert "does not contain a gene" in result.output
 
+    def test_analyze_failed_translation_is_not_offered_again(self, runner):
+        with runner.isolated_filesystem():
+            runner.invoke(cli, ["add", "--id", "123456789", "--dna", "CCCCCCCCCC"])
+            result = runner.invoke(cli, ["analyze", "--id", "123456789"], input="1\nY\n1\nY\n1\nY\n")
+            assert result.exit_code == 0
+            assert "does not contain a gene" in result.output
+            assert result.output.count("Translation (RNA to protein)") == 3
+            assert "No further analyses can be performed" in result.output
+
     def test_analyze_invalid_menu_choice_is_rejected(self, runner):
         with runner.isolated_filesystem():
             runner.invoke(cli, ["add", "--id", "123456789", "--dna", "ACGT"])
