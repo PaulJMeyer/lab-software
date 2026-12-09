@@ -159,7 +159,7 @@ Writes all samples' ID and DNA sequence to timestamped files in `data/exports/` 
 
 ## Testing
 
-Tests are written with `pytest` and cover validation, business logic, persistence, DNA analysis, and all CLI commands.
+Tests are written with `pytest`. They focus on the core logic (validation, DNA analysis, services, persistence, export); the CLI has one smoke test per command.
 
 ```bash
 # Run tests

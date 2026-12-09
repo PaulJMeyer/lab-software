@@ -21,19 +21,22 @@ lab-software/
 │   │   └── demo.py           # Manual demo/test script
 │   ├── services/
 │   │   ├── lab_service.py    # Business logic / in-memory sample management
-│   │   └── template_service.py # Business logic / in-memory fragment template management
+│   │   ├── template_service.py # Business logic / in-memory fragment template management
+│   │   ├── analysis_service.py # Analysis registry: which analyses remain, run + store result
+│   │   ├── fragment_service.py # Template check: region after recognition site, wildtype vs. mutant
+│   │   └── fasta_import_service.py # FASTA import workflow: scan folder, register records, move files
 │   └── main.py                # Entry point (calls cli())
 ├── tests/
 │   ├── __init__.py
-│   ├── test_models.py        # Tests for Sample validation
-│   ├── test_lab_service.py   # Tests for LabService
-│   ├── test_template_service.py # Tests for TemplateService
-│   ├── test_storage_json.py  # Tests for JSON persistence (samples)
-│   ├── test_template_storage.py # Tests for JSON persistence (templates)
-│   ├── test_dna_tools.py     # Tests for DNA analysis functions
-│   ├── test_fasta_import.py  # Tests for FASTA parsing and ID generation
-│   ├── test_cli.py           # Tests for CLI commands (Click CliRunner)
-│   └── test_main.py          # Smoke test for the entry point
+│   ├── test_models.py        # Validation of Sample and FragmentTemplate
+│   ├── test_dna_tools.py     # DNA analysis functions
+│   ├── test_lab_service.py   # LabService and TemplateService
+│   ├── test_analysis_service.py # Running/storing analyses, skipping failed ones
+│   ├── test_fragment_service.py # Wildtype vs. mutant detection
+│   ├── test_fasta_import.py  # FASTA parsing, ID generation, import workflow
+│   ├── test_storage.py       # JSON persistence and CSV/Excel export
+│   ├── test_cli.py           # Smoke tests, one per command (Click CliRunner)
+│   └── test_demo.py          # Smoke test for the demo script
 ├── .github/
 │   └── workflows/
 │       └── tests.yml         # CI: runs pytest with coverage on every push/PR
@@ -60,7 +63,7 @@ lab-software/
 - **io** – persistence layer, converts domain objects to/from JSON
 - **scripts** – application entry points (CLI, demo)
 
-Dependency direction: `scripts → services → domain`, `scripts → io → domain`, and `scripts → analysis → domain`. `services` does not know about `io` or `analysis` directly (persistence and analysis are orchestrated by the CLI, not by the service itself).
+Dependency direction: `scripts → services → domain`, `scripts → io → domain`, `services → analysis → domain`. The CLI only handles input/output and persistence (load/save); the workflows themselves (which analyses remain, the template check, the FASTA import) live in `services` and return plain result objects, so the core logic can be tested without simulating keyboard input. The only file I/O inside `services` is the FASTA import, which reads and moves the files it imports; saving is passed in as a callback.
 
 ## Modules in Detail
 
@@ -115,7 +118,7 @@ Dependency direction: `scripts → services → domain`, `scripts → io → dom
 - Click group `cli` with commands: `add`, `list`, `update`, `delete`, `search`, `analyze`, `import-fasta`, `add-template`, `list-templates`, `search-fragment`, `export`.
 - **Per-field validation callbacks** (`validate_id_option`, `validate_dna_option`): attached to the `--id`/`--dna` options of `add` and `update`. They call `validate_sample_id_format`/`validate_sample_dna_format` from `models.py` and raise `click.BadParameter` on failure. Combined with `prompt=True`, this makes Click reprompt for that specific field immediately — e.g. an invalid ID is caught and re-asked before the DNA sequence is even requested, rather than only surfacing after both fields have been entered. When a value is passed non-interactively via the flag (not the prompt) and fails validation, Click reports a standard usage error and exits with code 2, instead of falling through to the command's own try/except.
 - **`ANALYSES`**: a registry list of `(field_name, label, function)` tuples — `reverse_complement`, `rna_transcript` (via `transcribe`), and `protein` (via `translate`) — driving the `analyze` menu.
-- `analyze --id <id>`: interactive loop. Computes which analyses haven't been performed yet (`getattr(sample, field_name) is None`), shows them as a numbered menu (`click.IntRange` reprompts on out-of-range/non-numeric input), runs the chosen one, stores the result on the `Sample` instance, saves state immediately, then asks "Do you want to perform further analysis?" (`click.confirm`). Repeats until the user declines or no analyses remain; reports completion once nothing is left. A translation attempt without a start codon shows the error but doesn't store a result, so it remains offered on the next run.
+- `analyze --id <id>`: interactive loop. Gets the analyses not yet performed from `analysis_service.remaining_analyses`, shows them as a numbered menu (`click.IntRange` reprompts on out-of-range/non-numeric input), runs the chosen one, stores the result on the `Sample` instance, saves state immediately, then asks "Do you want to perform further analysis?" (`click.confirm`). Repeats until the user declines or no analyses remain; reports completion once nothing is left. A failed analysis (e.g. translation without a start codon) shows the error, stores nothing, and is not offered again in the same session; it remains available on the next run.
 - `search --id <id>`: shows sample details plus any derived fields that are not `None` (reverse complement, RNA transcript, protein). `list` intentionally does **not** show these — it stays a compact overview.
 - `import-fasta`: scans `data/fasta_import/` for `.fasta`/`.fa` files, parses each with `parse_fasta`, and registers one `Sample` per record with a randomly generated ID (via `generate_sample_id`). Invalid records (e.g. bad DNA characters) are skipped with an error message; the rest of the file and any other files still get processed. A file with no parsable FASTA records is reported and left in place (not moved). Successfully processed files are moved into `data/fasta_import/processed/`, prefixed with a timestamp to avoid name collisions on repeated imports. Prints a final summary of imported/failed record counts. Does not automatically run any analyses — those remain a separate step via `analyze`.
 - `add-template --name <name> --recognition <seq> --wildtype <seq>`: creates a `FragmentTemplate`, independent of any sample (its own top-level command, not nested under `analyze` or `search-fragment`). Uses the same `validate_dna_option` callback for reprompting on invalid recognition/wildtype sequences; `name` uniqueness is enforced by `TemplateService.add_template`.
@@ -138,22 +141,14 @@ Dependency direction: `scripts → services → domain`, `scripts → io → dom
 
 ### `tests/`
 - Flat structure, a single `__init__.py` at the root (ensures pytest adds the project root to `sys.path` so `app` is importable).
-- `test_models.py`: validation rules for `Sample` (ID format, DNA character set, normalization), derived-field defaults/assignment, and `FragmentTemplate` validation (name stripping/non-empty, recognition/wildtype sequence validation and normalization).
-- `test_lab_service.py`: `LabService` behavior incl. `update_sample`, duplicate handling, and the reset of derived analysis fields on update.
-- `test_template_service.py`: `TemplateService` behavior — add/list/find, duplicate name handling, state get/set.
-- `test_storage_json.py`: save/load roundtrip via `tmp_path`, missing file, duplicate IDs on load, roundtrip of derived analysis fields (set and unset).
-- `test_template_storage.py`: save/load roundtrip for templates via `tmp_path`, missing file, duplicate names on load.
-- `test_dna_tools.py`: reverse complement and transcription incl. ambiguity codes and gap characters; translation incl. stop-codon handling, start codons not at position 0, missing start codon, and incomplete trailing codons; `find_fragment_positions` incl. overlapping matches; `extract_region_after` incl. not-found and not-enough-bases-remaining cases.
-- `test_fasta_import.py`: FASTA parsing (single/multi-record, multi-line sequences, blank lines, missing header), and sample ID generation incl. the collision-retry path (via `monkeypatch` on `random.choice`).
-- `test_export.py`: CSV/Excel export — expected columns, empty-sample-list handling, parent directory creation, roundtrip via `pandas.read_csv`/`read_excel`.
-- `test_cli.py`: all CLI commands via Click's `CliRunner` + `isolated_filesystem()`, success and error paths, including the interactive `analyze` menu (selection, reprompt on invalid input, shrinking menu, completion message, translation-without-gene error), `search`'s conditional display of derived fields, `import-fasta` (single/multi-record files, partial failures, non-FASTA files ignored, malformed files left in place, successful files moved to `processed/`), `add-template`/`list-templates`, `search-fragment` (both modes, reprompt on invalid sequence, wildtype vs. mutant detection, recognition-sequence-not-found, no-templates-available), and `export` (both formats, single-format, no-samples message, invalid `--format` rejection).
-- `test_main.py`: smoke test confirming the entry point imports and exposes `cli`.
+- Focus is the core logic: validation (`test_models.py`), DNA functions (`test_dna_tools.py`), services (`test_lab_service.py`, `test_analysis_service.py`, `test_fragment_service.py`, `test_fasta_import.py`) and persistence/export (`test_storage.py`). Similar cases are grouped with `pytest.mark.parametrize`.
+- `test_cli.py` holds one smoke test per command (or small group of commands) to check the wiring; CLI error messages are not tested individually.
 - Run with `uv run pytest -v`, or with coverage: `uv run pytest --cov=app --cov-report=term-missing -v`.
-- Currently at 100% coverage (excluding `demo.py`), 153 tests.
+- Core modules are fully covered; the CLI is covered by the smoke tests only, so total coverage is below 100% by design.
 
 ### `.github/workflows/tests.yml`
 - Runs on every push and pull request.
-- Installs dependencies via `uv sync --dev`, runs `pytest --cov=app` with terminal and HTML coverage reports.
+- Installs dependencies via `uv sync --locked --dev` (fails if `uv.lock` is out of date), runs `pytest --cov=app` with terminal and HTML coverage reports.
 - Coverage summary is written to the GitHub Actions job summary (visible per run, no third-party service).
 - Full HTML coverage report is uploaded as a downloadable artifact.
 
@@ -193,7 +188,7 @@ Dependency direction: `scripts → services → domain`, `scripts → io → dom
 - `LabService` and `storage_json` are cleanly separated, but the CLI currently handles orchestration (load/save on every command) – as complexity grows, a repository pattern or context manager might make sense.
 - Since each CLI invocation starts a new process, there's no in-memory state between commands – every operation fully reads/writes the JSON file. This could become relevant with larger datasets (keyword: later migration to SQLite, as planned in the sister project `library-tracker`).
 - `app/analysis/` is intentionally separate from `app/services/` — it holds pure, stateless sequence-analysis functions with no dependency on the in-memory sample store, so it can be reused (e.g. for FASTA-file analysis) without going through `LabService`.
-- Derived analysis fields on `Sample` are mutated in place by the CLI (`setattr` on the object returned by `find_sample`, which is the same instance held in `LabService`'s internal dict) rather than via `LabService`. If analysis logic needs to move behind a service method later (e.g. once FASTA import reuses it), consider adding something like `LabService.record_analysis_result(sample_id, field_name, value)` to keep all sample mutation behind the service boundary.
+- Derived analysis fields on `Sample` are set in place by `analysis_service.run_analysis` (on the same instance held in `LabService`'s internal dict); the CLI then saves the state.
 - FASTA-imported samples get a randomly generated ID rather than one derived from the FASTA header, since headers are free-form text and don't match the required 9-digit format. The original header text is only shown in the import output, not stored on the `Sample` — if traceability back to the source header becomes important, `Sample` would need an additional field for it.
 - `import-fasta` does not automatically run any analyses on imported samples; that's a deliberate, separate step via `analyze`, though this may change later (see roadmap).
 - `search-fragment`'s "Wildtype vs. Mutant" comparison is an exact string match between the extracted region and `FragmentTemplate.wildtype_sequence` — any difference (including a single base substitution, insertion, or deletion that shifts the frame) is reported as "Mutant" with no further characterization of what changed. If more detail becomes useful later (e.g. highlighting the specific differing positions, or classifying substitution vs. indel), that logic would extend `extract_region_after`'s result rather than the exact-match check itself.
