@@ -1,3 +1,4 @@
 [run]
 omit =
     app/scripts/demo.py
+    app/main.py

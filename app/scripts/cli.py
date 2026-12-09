@@ -1,29 +1,22 @@
 import click
 from pathlib import Path
-from datetime import datetime
 from pydantic import ValidationError
 from app.domain.models import Sample, FragmentTemplate, validate_sample_id_format, validate_sample_dna_format
 from app.services.lab_service import LabService
 from app.services.template_service import TemplateService
+from app.services.analysis_service import remaining_analyses, run_analysis
+from app.services.fragment_service import check_template
+from app.services.fasta_import_service import import_fasta_directory
 from app.io.storage_json import save_samples, load_samples
 from app.io.template_storage import save_templates, load_templates
-from app.io.fasta_import import parse_fasta, generate_sample_id
-from app.analysis.dna_tools import reverse_complement, transcribe, translate, find_fragment_positions, extract_region_after
-from app.io.export import export_to_csv, export_to_excel
+from app.analysis.dna_tools import find_fragment_positions
+from app.io.export import export_samples
 
 DATA_PATH = Path("data/lab_state.json")
 TEMPLATES_PATH = Path("data/fragment_templates.json")
 FASTA_IMPORT_DIR = Path("data/fasta_import")
 FASTA_PROCESSED_DIR = FASTA_IMPORT_DIR / "processed"
-FASTA_EXTENSIONS = {".fasta", ".fa"}
 EXPORT_DIR = Path("data/exports")
-
-# Available analyses: (field name on Sample, display label, function computing the result)
-ANALYSES = [
-    ("reverse_complement", "Reverse complement", reverse_complement),
-    ("rna_transcript", "Transcription (DNA to RNA)", transcribe),
-    ("protein", "Translation (RNA to protein)", translate),
-]
 
 def get_service():
     service = LabService()
@@ -148,10 +141,7 @@ def analyze(sample_id):
 
     failed = set()
     while True:
-        remaining = [
-            (key, label, func) for key, label, func in ANALYSES
-            if getattr(sample, key) is None and key not in failed
-        ]
+        remaining = remaining_analyses(sample, skip=failed)
 
         if not remaining:
             if failed:
@@ -161,19 +151,18 @@ def analyze(sample_id):
             return
 
         click.echo("\nAvailable analyses:")
-        for i, (key, label, func) in enumerate(remaining, start=1):
-            click.echo(f"{i}. {label}")
+        for i, analysis in enumerate(remaining, start=1):
+            click.echo(f"{i}. {analysis.label}")
 
         choice = click.prompt("Select an analysis to perform", type=click.IntRange(1, len(remaining)))
-        key, label, func = remaining[choice - 1]
+        analysis = remaining[choice - 1]
 
         try:
-            result = func(sample.sample_dna)
-            setattr(sample, key, result)
+            result = run_analysis(sample, analysis)
             save_samples(DATA_PATH, service.get_state())
-            click.echo(click.style(f"✓ {label}: {result}", fg="green"))
+            click.echo(click.style(f"✓ {analysis.label}: {result}", fg="green"))
         except ValueError as e:
-            failed.add(key)
+            failed.add(analysis.key)
             click.echo(click.style(f"✗ Error: {e}", fg="red"))
 
         if not click.confirm("Do you want to perform further analysis?"):
@@ -183,50 +172,23 @@ def analyze(sample_id):
 def import_fasta():
     """Import samples from FASTA files placed in data/fasta_import/"""
     service = get_service()
-
-    FASTA_IMPORT_DIR.mkdir(parents=True, exist_ok=True)
-    FASTA_PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-
-    fasta_files = sorted(
-        p for p in FASTA_IMPORT_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in FASTA_EXTENSIONS
+    report = import_fasta_directory(
+        service, FASTA_IMPORT_DIR, FASTA_PROCESSED_DIR,
+        save=lambda: save_samples(DATA_PATH, service.get_state()),
     )
 
-    if not fasta_files:
+    if report.files_found == 0:
         click.echo(f"No FASTA files found in '{FASTA_IMPORT_DIR}'.")
         return
 
-    existing_ids = set(service.get_state().keys())
-    total_imported = 0
-    total_failed = 0
+    for name in report.empty_files:
+        click.echo(click.style(f"✗ {name}: no FASTA records found.", fg="red"))
+    for header, sample_id in report.imported:
+        click.echo(click.style(f"✓ Imported '{header}' as sample '{sample_id}'.", fg="green"))
+    for header, file_name, error in report.failed:
+        click.echo(click.style(f"✗ Failed to import '{header}' from {file_name}: {error}", fg="red"))
 
-    for file_path in fasta_files:
-        text = file_path.read_text(encoding="utf-8")
-        records = parse_fasta(text)
-
-        if not records:
-            click.echo(click.style(f"✗ {file_path.name}: no FASTA records found.", fg="red"))
-            continue
-
-        for header, sequence in records:
-            try:
-                sample_id = generate_sample_id(existing_ids)
-                sample = Sample(sample_id=sample_id, sample_dna=sequence)
-                service.add_sample(sample)
-                existing_ids.add(sample_id)
-                click.echo(click.style(f"✓ Imported '{header}' as sample '{sample_id}'.", fg="green"))
-                total_imported += 1
-            except (ValidationError, ValueError) as e:
-                click.echo(click.style(f"✗ Failed to import '{header}' from {file_path.name}: {e}", fg="red"))
-                total_failed += 1
-
-        save_samples(DATA_PATH, service.get_state())
-
-        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        destination = FASTA_PROCESSED_DIR / f"{timestamp}_{file_path.name}"
-        file_path.rename(destination)
-
-    click.echo(f"\nImport complete: {total_imported} sample(s) imported, {total_failed} failed.")
+    click.echo(f"\nImport complete: {len(report.imported)} sample(s) imported, {len(report.failed)} failed.")
 
 @cli.command(name="add-template")
 @click.option("--name", "name", required=True, prompt="Template name (e.g. gene name)", help="Name of the template")
@@ -294,24 +256,20 @@ def search_fragment(sample_id):
     choice = click.prompt("Select a template", type=click.IntRange(1, len(templates)))
     template = templates[choice - 1]
 
-    region = extract_region_after(
-        sample.sample_dna, template.recognition_sequence, len(template.wildtype_sequence)
-    )
-
-    if region is None:
+    match = check_template(sample.sample_dna, template)
+    if match is None:
         click.echo(click.style(
             f"✗ Recognition sequence not found in sample '{sample_id}' "
             "(or not enough sequence remains after the match).", fg="red"
         ))
         return
 
-    is_wildtype = region == template.wildtype_sequence
-    status = "Wildtype" if is_wildtype else "Mutant"
+    status = "Wildtype" if match.is_wildtype else "Mutant"
     click.echo(f"\nTemplate:             {template.name}")
     click.echo(f"Recognition sequence: {template.recognition_sequence}")
-    click.echo(f"Region found:         {region}")
+    click.echo(f"Region found:         {match.region}")
     click.echo(f"Wildtype reference:   {template.wildtype_sequence}")
-    click.echo(click.style(f"Result:               {status}", fg="green" if is_wildtype else "yellow"))
+    click.echo(click.style(f"Result:               {status}", fg="green" if match.is_wildtype else "yellow"))
 
 @cli.command()
 @click.option(
@@ -329,19 +287,7 @@ def export(export_format):
         click.echo("No samples to export.")
         return
 
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    written_paths = []
-
-    if export_format in ("csv", "both"):
-        csv_path = EXPORT_DIR / f"lab_samples_{timestamp}.csv"
-        export_to_csv(samples, csv_path)
-        written_paths.append(csv_path)
-
-    if export_format in ("xlsx", "both"):
-        xlsx_path = EXPORT_DIR / f"lab_samples_{timestamp}.xlsx"
-        export_to_excel(samples, xlsx_path)
-        written_paths.append(xlsx_path)
+    written_paths = export_samples(samples, EXPORT_DIR, export_format)
 
     for path in written_paths:
         click.echo(click.style(f"✓ Exported {len(samples)} sample(s) to '{path}'.", fg="green"))

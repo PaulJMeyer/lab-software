@@ -23,4 +23,5 @@ include = ["app*"]
 [tool.coverage.run]
 omit = [
     "app/scripts/demo.py",
+    "app/main.py",
 ]
