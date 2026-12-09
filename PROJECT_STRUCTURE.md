@@ -15,7 +15,11 @@ lab-software/
 │   │   ├── storage_json.py    # Persistence: load/save samples as JSON
 │   │   ├── template_storage.py # Persistence: load/save fragment templates as JSON
 │   │   ├── fasta_import.py   # FASTA parsing and sample ID generation for import
-│   │   └── export.py         # Sample export to CSV and Excel
+│   │   ├── export.py         # Sample export to CSV and Excel
+│   │   └── remote/           # Public database clients (stdlib urllib, no API keys)
+│   │       ├── http.py       # GET helper, RemoteError
+│   │       ├── ensembl.py    # Gene lookup + genomic region sequence
+│   │       └── clinvar.py    # Pathogenic variants via NCBI E-utilities
 │   ├── scripts/
 │   │   ├── cli.py            # Click-based CLI commands
 │   │   └── demo.py           # Manual demo/test script
@@ -24,7 +28,8 @@ lab-software/
 │   │   ├── template_service.py # Business logic / in-memory fragment template management
 │   │   ├── analysis_service.py # Analysis registry: which analyses remain, run + store result
 │   │   ├── fragment_service.py # Template check: region after recognition site, wildtype vs. mutant
-│   │   └── fasta_import_service.py # FASTA import workflow: scan folder, register records, move files
+│   │   ├── fasta_import_service.py # FASTA import workflow: scan folder, register records, move files
+│   │   └── gene_service.py   # fetch-gene, ClinVar variants -> templates, variant hunt
 │   └── main.py                # Entry point (calls cli())
 ├── tests/
 │   ├── __init__.py
@@ -35,6 +40,8 @@ lab-software/
 │   ├── test_fragment_service.py # Wildtype vs. mutant detection
 │   ├── test_fasta_import.py  # FASTA parsing, ID generation, import workflow
 │   ├── test_storage.py       # JSON persistence and CSV/Excel export
+│   ├── test_gene_service.py  # Variant templates from ClinVar records, variant hunt
+│   ├── test_remote_sources.py # Parsing of Ensembl/ClinVar responses (HTTP mocked)
 │   ├── test_cli.py           # Smoke tests, one per command (Click CliRunner)
 │   └── test_demo.py          # Smoke test for the demo script
 ├── .github/
@@ -64,6 +71,8 @@ lab-software/
 - **scripts** – application entry points (CLI, demo)
 
 Dependency direction: `scripts → services → domain`, `scripts → io → domain`, `services → analysis → domain`. The CLI only handles input/output and persistence (load/save); the workflows themselves (which analyses remain, the template check, the FASTA import) live in `services` and return plain result objects, so the core logic can be tested without simulating keyboard input. The only file I/O inside `services` is the FASTA import, which reads and moves the files it imports; saving is passed in as a callback.
+
+Network access lives only in `app/io/remote/`. Tests replace those functions with fakes, so the test suite never goes online.
 
 ## Modules in Detail
 

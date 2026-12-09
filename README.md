@@ -17,6 +17,7 @@ A lightweight command-line application for managing biological lab samples. Supp
 - Search a sample for a DNA fragment: enter a sequence directly, or use a saved recognition/wildtype template to detect wildtype vs. mutant
 - Create reusable fragment templates independently of any sample
 - Export all samples (ID and DNA) to CSV and/or Excel
+- Download a gene from Ensembl, import its known pathogenic ClinVar variants as templates, and hunt for those variants in any sample
 - Persistent storage via JSON file
 - Duplicate ID prevention
 
@@ -57,6 +58,13 @@ python -m app.main list-templates
 
 # Search a sample for a DNA fragment (sequence or template)
 python -m app.main search-fragment --id "123456789"
+
+# Download a gene (+ its known ClinVar variants as templates)
+python -m app.main fetch-gene BRCA1
+
+# Check a sample against all known variants of its gene
+python -m app.main hunt-variants --id "123456789"
+python -m app.main hunt-variants --id "123456789" --gene BRCA1 --show-all
 
 # Export all samples to CSV and Excel (default: both)
 python -m app.main export
@@ -134,6 +142,29 @@ Result:               Mutant
 
 This is intended as groundwork for future mutation-analysis workflows. Fragment search results are shown live and are **not** currently stored on the sample (unlike `analyze`'s reverse complement/transcription/translation, which are persisted).
 
+### Gene download & variant hunt
+
+```bash
+python -m app.main fetch-gene BRCA1
+```
+
+1. Looks the gene up in [Ensembl](https://rest.ensembl.org) and downloads its genomic region (GRCh38, **forward strand**, introns included) as a new sample with a random 9-digit ID. Gene symbol, Ensembl ID, chromosome and start position are stored on the sample and shown by `search`.
+2. Downloads the gene's pathogenic variants from [ClinVar](https://www.ncbi.nlm.nih.gov/clinvar/) (via NCBI E-utilities) and turns every single-base variant into a template: the recognition sequence is the shortest stretch (20–60 bases) right before the variant that occurs only once in the gene, and the wildtype sequence is the reference base. Insertions/deletions are skipped for now. Use `--no-variants` to skip this step, `--species mus_musculus` for other Ensembl species (no ClinVar data), `--max-variants` to limit the download.
+
+```
+✓ Registered BRCA1 (ENSG00000012048, chr17:43044292-43170245, 125954 bases) as sample '384719562'.
+Downloading pathogenic variants from ClinVar...
+✓ Added 1832 variant template(s) for BRCA1.
+```
+
+```bash
+python -m app.main hunt-variants --id 384719562
+```
+
+Runs every template of the sample's gene (or `--gene`) against the sample and lists the variants it carries; `--show-all` also lists wildtype and not-found results. A freshly downloaded reference gene is wildtype everywhere. To see a hit, import a patient sequence of that gene region (FASTA) and run `hunt-variants --id <id> --gene BRCA1`, or change a base of the reference with `update`. Research and teaching tool only, not a medical diagnosis.
+
+No API keys are needed. NCBI allows 3 requests/second without a key; with a (free) key in the `NCBI_API_KEY` environment variable it allows 10.
+
 ### Export
 
 ```bash
@@ -188,7 +219,8 @@ Tests run automatically on every push and pull request via GitHub Actions; the c
 - [ ] Template management: update/delete templates
 - [x] Export (CSV, Excel): base sample data
   - [ ] Include derived analysis fields / mutation-match results in export
-- [ ] Perspective: direct download from bioinformatics databases (e.g. NCBI, ENA)
+- [x] Download genes from Ensembl and known variants from ClinVar; variant hunt
+  - [ ] Insertions/deletions as variant templates
 
 ---
 
