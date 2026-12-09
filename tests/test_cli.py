@@ -72,3 +72,33 @@ def test_import_fasta(run):
 
 def test_export(run_with_sample):
     assert run_with_sample("export").output.count("Exported 1 sample(s)") == 2
+
+
+def test_fetch_gene_and_hunt_variants(run, monkeypatch):
+    from app.io.remote import clinvar, ensembl
+    from tests.test_gene_service import REFERENCE_DNA, spdi_at, other_base
+
+    gene = ensembl.GeneInfo("ENSG01", "GENEX", "homo_sapiens", "17", 1001, 1400, 1, "GRCh38")
+    monkeypatch.setattr(ensembl, "lookup_gene", lambda symbol, species: gene)
+    monkeypatch.setattr(ensembl, "fetch_region_sequence", lambda *args: REFERENCE_DNA)
+    alt = other_base(REFERENCE_DNA[200])
+    monkeypatch.setattr(clinvar, "fetch_pathogenic_variants", lambda symbol, max_results: [
+        clinvar.ClinVarVariant("1", "c.100X>Y", "Pathogenic", spdi_at(200, alt))])
+
+    result = run("fetch-gene", "GENEX")
+    assert "Added 1 variant template(s) for GENEX" in result.output
+    sample_id = result.output.split("as sample '")[1][:9]
+    assert "0 mutant, 1 wildtype" in run("hunt-variants", "--id", sample_id).output
+
+    run("update", "--id", sample_id, "--dna", REFERENCE_DNA[:200] + alt + REFERENCE_DNA[201:])
+    hunt = run("hunt-variants", "--id", sample_id).output
+    assert "MUTANT" in hunt and "c.100X>Y" in hunt
+
+
+def test_fetch_gene_reports_network_errors(run, monkeypatch):
+    from app.io.remote import http
+
+    def unreachable(*args, **kwargs):
+        raise http.RemoteError("Could not reach https://rest.ensembl.org")
+    monkeypatch.setattr(http, "get_text", unreachable)
+    assert "Could not fetch gene 'BRCA1'" in run("fetch-gene", "BRCA1").output

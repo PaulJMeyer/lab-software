@@ -46,6 +46,14 @@ class Sample(BaseModel):
     reverse_complement: Optional[str] = None
     rna_transcript: Optional[str] = None
     protein: Optional[str] = None
+    # Source metadata, set when a sample is downloaded from a database (e.g. via 'fetch-gene')
+    gene_symbol: Optional[str] = None
+    species: Optional[str] = None
+    source_db: Optional[str] = None
+    accession: Optional[str] = None
+    chromosome: Optional[str] = None
+    region_start: Optional[int] = None  # 1-based genomic position of the first base (forward strand)
+    assembly: Optional[str] = None
 
     @field_validator("sample_id")
     @classmethod
@@ -72,6 +80,10 @@ class FragmentTemplate(BaseModel):
     name: str = Field(min_length=1)
     recognition_sequence: str
     wildtype_sequence: str
+    # Set for templates generated from a variant database (e.g. ClinVar via 'fetch-gene')
+    gene_symbol: Optional[str] = None
+    source_id: Optional[str] = None
+    significance: Optional[str] = None
 
     @field_validator("name")
     @classmethod
