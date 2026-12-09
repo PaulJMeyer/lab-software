@@ -21,7 +21,7 @@ def main():
         print(s)
 
     # Neues Sample hinzufügen
-    sample1 = Sample("987654321", "ACGCTGATGCTAGCCTATCGATCGGATATCGCGAT")
+    sample1 = Sample(sample_id="987654321", sample_dna="ACGCTGATGCTAGCCTATCGATCGGATATCGCGAT")
 
     try:
         service.add_sample(sample1)

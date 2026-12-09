@@ -146,11 +146,18 @@ def analyze(sample_id):
         click.echo(click.style(f"✗ No sample found with ID '{sample_id}'.", fg="red"))
         return
 
+    failed = set()
     while True:
-        remaining = [(key, label, func) for key, label, func in ANALYSES if getattr(sample, key) is None]
+        remaining = [
+            (key, label, func) for key, label, func in ANALYSES
+            if getattr(sample, key) is None and key not in failed
+        ]
 
         if not remaining:
-            click.echo("All analyses have already been performed for this sample.")
+            if failed:
+                click.echo("No further analyses can be performed for this sample.")
+            else:
+                click.echo("All analyses have already been performed for this sample.")
             return
 
         click.echo("\nAvailable analyses:")
@@ -166,6 +173,7 @@ def analyze(sample_id):
             save_samples(DATA_PATH, service.get_state())
             click.echo(click.style(f"✓ {label}: {result}", fg="green"))
         except ValueError as e:
+            failed.add(key)
             click.echo(click.style(f"✗ Error: {e}", fg="red"))
 
         if not click.confirm("Do you want to perform further analysis?"):
