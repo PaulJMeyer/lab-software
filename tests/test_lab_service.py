@@ -22,11 +22,13 @@ def test_duplicate_id_is_rejected(service):
         service.add_sample(Sample(sample_id="111111111", sample_dna="GGGG"))
 
 
-def test_update_replaces_dna_and_clears_analysis_results(service):
+def test_update_replaces_dna_clears_results_keeps_metadata(service):
     service.find_sample("111111111").protein = "M"
+    service.find_sample("111111111").gene_symbol = "BRCA1"
     updated = service.update_sample("111111111", "TTTT")
     assert updated.sample_dna == "TTTT"
     assert updated.protein is None
+    assert updated.gene_symbol == "BRCA1"  # source metadata is kept
 
 
 def test_delete(service):

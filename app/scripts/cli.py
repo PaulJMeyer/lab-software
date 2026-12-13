@@ -7,6 +7,8 @@ from app.services.template_service import TemplateService
 from app.services.analysis_service import remaining_analyses, run_analysis
 from app.services.fragment_service import check_template
 from app.services.fasta_import_service import import_fasta_directory
+from app.services.gene_service import fetch_gene_sample, import_clinvar_templates, hunt_variants
+from app.io.remote.http import RemoteError
 from app.io.storage_json import save_samples, load_samples
 from app.io.template_storage import save_templates, load_templates
 from app.analysis.dna_tools import find_fragment_positions
@@ -17,6 +19,7 @@ TEMPLATES_PATH = Path("data/fragment_templates.json")
 FASTA_IMPORT_DIR = Path("data/fasta_import")
 FASTA_PROCESSED_DIR = FASTA_IMPORT_DIR / "processed"
 EXPORT_DIR = Path("data/exports")
+SEARCH_DNA_PREVIEW = 300
 
 def get_service():
     service = LabService()
@@ -120,8 +123,19 @@ def search(sample_id):
         click.echo(click.style(f"✗ No sample found with ID '{sample_id}'.", fg="red"))
         return
     click.echo(f"\nID:       {sample.sample_id}")
-    click.echo(f"DNA:      {sample.sample_dna}")
+    if len(sample.sample_dna) > SEARCH_DNA_PREVIEW:
+        click.echo(f"DNA:      {sample.sample_dna[:SEARCH_DNA_PREVIEW]}... (preview)")
+    else:
+        click.echo(f"DNA:      {sample.sample_dna}")
     click.echo(f"Length:   {len(sample.sample_dna)} bases")
+    if sample.gene_symbol is not None:
+        click.echo(f"Gene:     {sample.gene_symbol} ({sample.species})")
+    if sample.accession is not None:
+        location = ""
+        if sample.chromosome is not None and sample.region_start is not None:
+            end = sample.region_start + len(sample.sample_dna) - 1
+            location = f", chr{sample.chromosome}:{sample.region_start}-{end} {sample.assembly or ''}".rstrip()
+        click.echo(f"Source:   {sample.source_db} {sample.accession}{location}")
     if sample.reverse_complement is not None:
         click.echo(f"Reverse complement: {sample.reverse_complement}")
     if sample.rna_transcript is not None:
@@ -206,10 +220,13 @@ def add_template(name, recognition_sequence, wildtype_sequence):
         click.echo(click.style(f"✗ Error: {e}", fg="red"))
 
 @cli.command(name="list-templates")
-def list_templates():
+@click.option("--gene", "gene_symbol", default=None, help="Only show templates for this gene")
+def list_templates(gene_symbol):
     """List all fragment analysis templates"""
     service = get_template_service()
     templates = service.list_templates()
+    if gene_symbol:
+        templates = [t for t in templates if (t.gene_symbol or "").upper() == gene_symbol.upper()]
     if not templates:
         click.echo("No templates available. Use 'add-template' to create one.")
         return
@@ -291,6 +308,107 @@ def export(export_format):
 
     for path in written_paths:
         click.echo(click.style(f"✓ Exported {len(samples)} sample(s) to '{path}'.", fg="green"))
+
+@cli.command(name="fetch-gene")
+@click.argument("symbol")
+@click.option("--species", default="homo_sapiens", show_default=True, help="Ensembl species name")
+@click.option("--variants/--no-variants", default=True, show_default=True,
+              help="Also import known pathogenic ClinVar variants as templates (human only)")
+@click.option("--max-variants", default=500, show_default=True, help="Maximum ClinVar records to download")
+def fetch_gene(symbol, species, variants, max_variants):
+    """Download a gene from Ensembl and register it as a sample (optionally with ClinVar variant templates)"""
+    service = get_service()
+    try:
+        sample = fetch_gene_sample(symbol, set(service.get_state().keys()), species)
+    except (RemoteError, KeyError, ValueError) as e:
+        click.echo(click.style(f"✗ Could not fetch gene '{symbol}': {e}", fg="red"))
+        return
+    service.add_sample(sample)
+    save_samples(DATA_PATH, service.get_state())
+    end = sample.region_start + len(sample.sample_dna) - 1
+    click.echo(click.style(
+        f"✓ Registered {sample.gene_symbol} ({sample.accession}, chr{sample.chromosome}:{sample.region_start}-{end}, "
+        f"{len(sample.sample_dna)} bases) as sample '{sample.sample_id}'.", fg="green"))
+
+    if not variants:
+        return
+    if species != "homo_sapiens":
+        click.echo("ClinVar only covers human variants; skipping variant import.")
+        return
+
+    click.echo("Downloading pathogenic variants from ClinVar...")
+    try:
+        report = import_clinvar_templates(sample, max_variants)
+    except (RemoteError, KeyError, ValueError) as e:
+        click.echo(click.style(f"✗ Could not import ClinVar variants: {e}", fg="red"))
+        return
+
+    template_service = get_template_service()
+    added = 0
+    for template in report.templates:
+        if template_service.find_template(template.name) is None:
+            template_service.add_template(template)
+            added += 1
+    save_templates(TEMPLATES_PATH, template_service.get_state())
+
+    skipped = (report.skipped_not_snv + report.skipped_outside_gene
+               + report.skipped_ref_mismatch + report.skipped_no_unique_context)
+    click.echo(click.style(f"✓ Added {added} variant template(s) for {sample.gene_symbol}.", fg="green"))
+    if skipped:
+        click.echo(
+            f"  Skipped {skipped}: {report.skipped_not_snv} not single-base, "
+            f"{report.skipped_outside_gene} outside the gene, {report.skipped_ref_mismatch} reference mismatch, "
+            f"{report.skipped_no_unique_context} no unique context."
+        )
+    click.echo(f"Next: python -m app.main hunt-variants --id {sample.sample_id}")
+
+
+@cli.command(name="hunt-variants")
+@click.option("--id", "sample_id", required=True, prompt="Sample ID", help="Sample ID to check")
+@click.option("--gene", "gene_symbol", default=None,
+              help="Gene whose variant templates to use (default: the sample's gene)")
+@click.option("--show-all", is_flag=True, help="Also list wildtype and not-found results")
+def hunt_variants_command(sample_id, gene_symbol, show_all):
+    """Check a sample against all known variant templates of a gene"""
+    service = get_service()
+    sample = service.find_sample(sample_id)
+    if sample is None:
+        click.echo(click.style(f"✗ No sample found with ID '{sample_id}'.", fg="red"))
+        return
+    gene_symbol = gene_symbol or sample.gene_symbol
+    if not gene_symbol:
+        click.echo(click.style("✗ Sample has no gene. Pass --gene, e.g. --gene BRCA1.", fg="red"))
+        return
+
+    templates = [t for t in get_template_service().list_templates()
+                 if (t.gene_symbol or "").upper() == gene_symbol.upper()]
+    if not templates:
+        click.echo(f"No variant templates for {gene_symbol}. Run 'fetch-gene {gene_symbol}' first.")
+        return
+
+    results = hunt_variants(sample.sample_dna, templates)
+    mutants = [r for r in results if r.match and not r.match.is_wildtype]
+    wildtype = [r for r in results if r.match and r.match.is_wildtype]
+    not_found = [r for r in results if r.match is None]
+
+    for r in results:
+        if r.match is None:
+            status, color = "not found", None
+        elif r.match.is_wildtype:
+            status, color = "wildtype", "green"
+        else:
+            status, color = f"MUTANT ({r.template.wildtype_sequence}>{r.match.region})", "yellow"
+        if show_all or color == "yellow":
+            line = f"{status:<18} {r.template.significance or '':<28} {r.template.name}"
+            click.echo(click.style(line, fg=color) if color else line)
+
+    click.echo(
+        f"\n{gene_symbol}: {len(templates)} known variant(s) checked: {len(mutants)} mutant, "
+        f"{len(wildtype)} wildtype, {len(not_found)} not found."
+    )
+    if mutants:
+        click.echo("Research and teaching tool only, not a medical diagnosis.")
+
 
 if __name__ == "__main__":  # pragma: no cover
     cli()
